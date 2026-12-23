@@ -238,8 +238,10 @@ describe("RepoPage", () => {
     it("draws the part week's count bars lighter inside an outline, and every other bar in full", async () => {
       const weekly = [week({ week: "2026-01-12", weekIndex: 0 }), week({ week: "2026-01-19", weekIndex: 1, partial: true })];
       // Recharts draws bars at full height straight away for a reader who prefers reduced motion; jsdom never runs its animation.
+      // Shadow `matches` on jsdom's own list rather than spreading it: a spread drops addEventListener, which Recharts subscribes with.
       const realMatchMedia = window.matchMedia;
-      window.matchMedia = (query: string) => ({ ...realMatchMedia(query), matches: query.includes("prefers-reduced-motion") });
+      window.matchMedia = (query: string) =>
+        Object.defineProperty(realMatchMedia(query), "matches", { value: query.includes("prefers-reduced-motion") });
       onTestFinished(() => {
         window.matchMedia = realMatchMedia;
       });

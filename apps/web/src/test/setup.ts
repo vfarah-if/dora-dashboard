@@ -28,20 +28,6 @@ globalThis.ResizeObserver = ResizeObserverStub as unknown as typeof ResizeObserv
 Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 800 });
 Object.defineProperty(HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 300 });
 
-if (!window.matchMedia) {
-  window.matchMedia = (query: string) =>
-    ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      addListener: () => {},
-      removeListener: () => {},
-      dispatchEvent: () => false,
-    }) as MediaQueryList;
-}
-
 afterEach(() => {
   cleanup();
   document.documentElement.removeAttribute("data-theme");
