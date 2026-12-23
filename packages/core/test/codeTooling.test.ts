@@ -164,6 +164,38 @@ describe("detectTooling", () => {
     });
   });
 
+  it("finds Node's test runner and its coverage floor through make, with the flags in a variable split over two lines", () => {
+    const facts = detectTooling([
+      file("biome.json", "{}"),
+      file(
+        "Makefile",
+        [
+          "NODE ?= node",
+          "COVERAGE_MIN ?= 90",
+          "COVERAGE = --experimental-test-coverage --test-coverage-include='src/**' \\",
+          "\t--test-coverage-lines=$(COVERAGE_MIN) --test-coverage-branches=$(COVERAGE_MIN)",
+          ".PHONY: check lint coverage",
+          "check: lint coverage ## every gate",
+          "lint:",
+          "\t@$(NODE) node_modules/@biomejs/biome/bin/biome ci .",
+          "coverage:",
+          "\t@$(NODE) --test $(COVERAGE) test/*.test.mjs",
+        ].join("\n"),
+      ),
+      workflow("make check 2>&1 | tee check.log"),
+    ]);
+
+    expect(facts).toEqual({
+      linters: ["biome"],
+      formatters: ["biome"],
+      weakFormatters: [],
+      ciLinters: ["biome"],
+      ciFormatChecks: ["biome"],
+      ciRunsTests: true,
+      coverageFloor: 90,
+    });
+  });
+
   it("does not count a prettier dependency as configuration", () => {
     const facts = detectTooling([file("package.json", JSON.stringify({ devDependencies: { prettier: "^3" } }))]);
     expect(facts.formatters).toEqual([]);
@@ -282,12 +314,36 @@ describe("detectTooling", () => {
     "dotnet test",
     "npx jest",
     "npx vitest run",
+    "npx mocha",
+    "./node_modules/.bin/mocha --recursive",
+    "node --test",
+    "node --import tsx --test test/",
+    "node -r ts-node/register --experimental-test-coverage --test-coverage-lines=80 --test",
+    "/usr/bin/node --test",
+    "deno test",
+    "bun test",
   ])("sees %s as a test run", (command) => {
     expect(detectTooling([workflow(command)]).ciRunsTests).toBe(true);
   });
 
-  it("sees no test run when CI only builds", () => {
-    expect(detectTooling([workflow("npm run build")]).ciRunsTests).toBe(false);
+  it.each([
+    "npm run build",
+    "node --version",
+    "node --test-reporter=spec scripts/build.mjs",
+    "node scripts/build.mjs --testing",
+    "node scripts/release.mjs --test",
+    "nodemon --test",
+    "ts-node --test x",
+    "node-gyp rebuild --test",
+  ])("sees no test run in %s", (command) => {
+    expect(detectTooling([workflow(command)]).ciRunsTests).toBe(false);
+  });
+
+  it("looks for Node's --test after at most 20 other options", () => {
+    const node = (options: number) => workflow(`node ${"--no-warnings ".repeat(options)}--test`);
+
+    expect(detectTooling([node(20)]).ciRunsTests).toBe(true);
+    expect(detectTooling([node(21)]).ciRunsTests).toBe(false);
   });
 
   it("reads jest thresholds from package.json, and falls back to statements", () => {
@@ -341,7 +397,7 @@ describe("hostile input", () => {
   it("reads a 250 KB line in about the time of one at the 2,000 character cut", () => {
     const lines = (length: number) =>
       workflowOf(
-        `steps:\n${["prettier ", "black ", "cargo fmt ", "mvn ", "gradle ", "ruff format "].map((word) => `      - run: ${word.repeat(Math.ceil(length / word.length))}`).join("\n")}\n`,
+        `steps:\n${["prettier ", "black ", "cargo fmt ", "mvn ", "gradle ", "node -x ", "ruff format "].map((word) => `      - run: ${word.repeat(Math.ceil(length / word.length))}`).join("\n")}\n`,
       );
     const facts = detectTooling([lines(250_000)]);
 
@@ -421,6 +477,51 @@ describe("hostile input", () => {
       const run = workflowOf("steps:\n  - run: make lint\n");
 
       expect(growth((m) => detectTooling([m, run]), makefile(200), makefile(800))).toBeLessThan(PROPORTIONAL);
+    });
+
+    it("joins a line ending in a backslash to the next, as make does", () => {
+      const makefile = file(
+        "Makefile",
+        [
+          "quality: lint \\",
+          "\tcheck",
+          "LINT = npx \\",
+          "\teslint .",
+          "lint:",
+          "\t$(LINT)",
+          "check:",
+          "\tprettier \\",
+          "  --check .",
+          "\tvitest run",
+        ].join("\n"),
+      );
+      const facts = detectTooling([makefile, workflowOf("steps:\n  - run: make quality\n")]);
+
+      expect(facts).toMatchObject({ ciLinters: ["eslint"], ciFormatChecks: ["prettier"], ciRunsTests: true });
+    });
+
+    it("skips a continued line that joins into more than 4 KB, and keeps the next recipe line", () => {
+      const continued = Array.from({ length: 1000 }, () => "\txxxx \\").join("\n"); // 5,000 characters once joined
+      const makefile = file("Makefile", `lint:\n\teslint . \\\n${continued}\n\tend\n\tprettier --check .\n`);
+      const facts = detectTooling([makefile, workflowOf("steps:\n  - run: make lint\n")]);
+
+      expect(facts.ciLinters).toEqual([]);
+      expect(facts.ciFormatChecks).toEqual(["prettier"]);
+    });
+
+    it("credits nothing to the target above a header that joins into more than 4 KB", () => {
+      const prerequisites = Array.from({ length: 900 }, (_, i) => `\tt${i} \\`).join("\n");
+      const makefile = file("Makefile", `ci:\n\teslint .\nbig: t \\\n${prerequisites}\n\tlast\n\n\tvitest run\n`);
+      const facts = detectTooling([makefile, workflowOf("steps:\n  - run: make ci\n")]);
+
+      expect(facts.ciLinters).toEqual(["eslint"]);
+      expect(facts.ciRunsTests).toBe(false);
+    });
+
+    it("joins a line only when it ends in an odd run of backslashes, as make does", () => {
+      const makefile = file("Makefile", "DIR = C:\\\\\nci:\n\teslint .\n");
+
+      expect(detectTooling([makefile, workflowOf("steps:\n  - run: make ci\n")]).ciLinters).toEqual(["eslint"]);
     });
 
     it("stops a target's prerequisites at a comment", () => {
@@ -513,6 +614,13 @@ describe("mentions that do not run a tool", () => {
     expect(facts.ciFormatChecks).toEqual([]);
   });
 
+  it("does not take a test reporter's settings for a test run", () => {
+    const yaml =
+      "steps:\n  - uses: dorny/test-reporter@v2\n    with:\n      reporter: mocha-json\n      path: mocha-report.xml\n";
+
+    expect(detectTooling([workflowOf(yaml)]).ciRunsTests).toBe(false);
+  });
+
   it("still sees a tool run after an install in the same line", () => {
     const facts = detectTooling([workflowOf("steps:\n  - run: npm install && npx eslint . && npx prettier --check .\n")]);
 
@@ -586,6 +694,19 @@ describe("coverage floor reading", () => {
     expect(detectTooling([script]).coverageFloor).toBeNull();
     expect(detectTooling([script, workflowOf("steps:\n  - run: npm test\n")]).coverageFloor).toBe(55);
     expect(detectTooling([workflowOf("steps:\n  - run: pytest --cov-fail-under=80\n")]).coverageFloor).toBe(80);
+  });
+
+  it("counts the lines figure of Node's --test-coverage-lines only when a workflow reaches it", () => {
+    const script = scripts({
+      test: "node --test --experimental-test-coverage --test-coverage-lines=85 --test-coverage-branches=50",
+    });
+
+    expect(detectTooling([script]).coverageFloor).toBeNull();
+    expect(detectTooling([script, workflowOf("steps:\n  - run: npm test\n")]).coverageFloor).toBe(85);
+    expect(
+      detectTooling([workflowOf("steps:\n  - run: node --test --experimental-test-coverage --test-coverage-lines 75\n")])
+        .coverageFloor,
+    ).toBe(75);
   });
 
   it("ignores a commented fail_under and a zero one", () => {

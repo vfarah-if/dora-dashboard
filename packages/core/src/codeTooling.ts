@@ -272,6 +272,12 @@ function recipeLines(lines: string[], expand: (line: string) => string | null): 
   const found: [string[], string][] = [];
   let current: string[] = [];
   for (const line of lines) {
+    if (line.length > MAX_MAKE_LINE) {
+      // Too long to read. A command is skipped, and any other line ends the target above it, because it may be a
+      // target whose name cannot be read, and the commands under that must not be credited to the one before.
+      if (!line.startsWith("\t")) current = [];
+      continue;
+    }
     const head = /^([A-Za-z0-9_.%/-]+(?:\s+[A-Za-z0-9_.%/-]+)*)\s*:(?![:=])(.*)$/.exec(line);
     if (head && !line.startsWith("\t")) {
       current = head[1]!.split(/\s+/).filter((t) => !t.startsWith("."));
@@ -292,8 +298,12 @@ function recipeLines(lines: string[], expand: (line: string) => string | null): 
 function makeTargets(files: readonly CandidateFile[]): Map<string, string[]> {
   const targets = new Map<string, string[]>();
   for (const file of files.filter((f) => /^(makefile|GNUmakefile)$/i.test(baseName(f.path)))) {
-    const lines = file.content.split("\n").filter((l) => l.length <= MAX_MAKE_LINE);
-    for (const [names, line] of recipeLines(lines, makeExpander(makeVariables(lines)))) {
+    // make reads a line that ends in an odd run of backslashes as one with the next, so a variable, a list of
+    // prerequisites or a command can run over several lines; an even run is escaped backslashes. Lines are joined
+    // before the length cut, which then applies to the whole.
+    const lines = file.content.replace(/(?<!\\)((?:\\\\)*)\\\r?\n[ \t]*/g, "$1 ").split("\n");
+    const readable = lines.filter((l) => l.length <= MAX_MAKE_LINE);
+    for (const [names, line] of recipeLines(lines, makeExpander(makeVariables(readable)))) {
       for (const name of names) targets.set(name, [...(targets.get(name) ?? []), line]);
     }
   }
@@ -403,8 +413,12 @@ const CI_FORMAT_CHECKS: [string, RegExp][] = [
   ["rustfmt", /\bcargo\s+fmt\b.{0,200}?--check\b|\brustfmt\b.{0,200}?--check\b/],
 ];
 
+// Node's runner is `node --test`, after up to 20 other options and their values; the limit keeps a line of `node -x`
+// words from costing time in the square of its length. `--test` after a script's path is the
+// script's own argument, and a `--test-` option alone, such as `--test-reporter`, does not start the runner. mocha
+// counts only as a command, so a reporter setting such as `mocha-json` does not.
 const CI_TESTS =
-  /\b(vitest|jest|pytest)\b|\bgo\s+test\b|\bcargo\s+test\b|\bnpm\s+(run\s+)?test\b|\b(pnpm|yarn)\s+test\b|\bmvn\b.{0,200}?\btest\b|\bgradlew?\s+.{0,200}?\btest\b|\bdotnet\s+test\b/;
+  /\b(vitest|jest|pytest)\b|(?<![\w.-])mocha(?![\w.-])|(?<![\w-])node(?:\s+--?\w[\w-]*(?:=\S*)?(?:\s+[^\s-]\S*)?){0,20}?\s+--test(?![\w-])|\b(deno|bun)\s+test\b|\bgo\s+test\b|\bcargo\s+test\b|\bnpm\s+(run\s+)?test\b|\b(pnpm|yarn)\s+test\b|\bmvn\b.{0,200}?\btest\b|\bgradlew?\s+.{0,200}?\btest\b|\bdotnet\s+test\b/;
 
 const anyCommand = (commands: readonly string[], pattern: RegExp) => commands.some((c) => pattern.test(c));
 
@@ -588,8 +602,10 @@ function coverageFloor(files: readonly CandidateFile[], ci: readonly string[]): 
       for (const m of withoutIniComments(content).matchAll(/\bfail_under\s*=\s*(\d+(?:\.\d+)?)/g)) found.push(Number(m[1]));
     }
   }
-  // A pytest flag counts only when a CI run reaches it.
-  for (const command of ci) for (const m of command.matchAll(/--cov-fail-under[= ](\d+(?:\.\d+)?)/g)) found.push(Number(m[1]));
+  // A pytest flag, or Node's line threshold, counts only when a CI run reaches it.
+  for (const command of ci) {
+    for (const m of command.matchAll(/--(?:cov-fail-under|test-coverage-lines)[= ](\d+(?:\.\d+)?)/g)) found.push(Number(m[1]));
+  }
   const set = found.filter((floor) => floor > 0);
   return set.length === 0 ? null : Math.min(...set);
 }
